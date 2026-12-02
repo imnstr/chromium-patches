@@ -21,12 +21,11 @@
 #include <optional>
 #include <string>
 
+#include "base/containers/span.h"
 #include "base/environment.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/logging.h"
-#include "base/no_destructor.h"
-#include "base/strings/utf_string_conversions.h"
 
 namespace media {
 
@@ -94,7 +93,8 @@ std::unique_ptr<MpxReader> MpxReader::CreateFromPath(
     return nullptr;
   }
   std::vector<uint8_t> buffer(static_cast<size_t>(size));
-  if (file.Read(0, reinterpret_cast<char*>(buffer.data()), size) != size) {
+  std::optional<size_t> bytes_read = file.Read(0, buffer);
+  if (!bytes_read || *bytes_read != static_cast<size_t>(size)) {
     LOG(ERROR) << "MpxReader: short read " << path.value();
     return nullptr;
   }
