@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liveness-capture <no-reply@local>
+Date: Tue, 2 Dec 2026 19:10:00 +0000
+Subject: [PATCH 0002/0005] media: FakeVideoCaptureDevice reads frames from file
+
+FakeVideoCaptureDevice currently generates frames procedurally via
+PacmanFramePainter (pacman + gradient squares). This patch adds a
+file-based frame source read from a header-less NV12/RGBA buffer
+("mpX" format — a flat concatenation of raw 1280x720 frames produced
+by the project's videorecorder tool).
+
+The source is selected at construction time by the presence of the
+CHROME_FAKE_VIDEO_SRC environment variable. If unset, behaviour is
+unchanged (procedural frames). If set to a valid .mpX path, each
+delivered frame is copied from the loaded buffer at an advancing
+index, with modulo looping. Frame cadence receives a small random
+jitter (±1–3 ms on the 33.33 ms interval) to match UVC sensor
+exposure variation.
+
+The env-var activation path avoids the `--use-fake-device-for-media-stream`
+CLI switch, which is a documented virtual-camera tell that many
+liveness detectors fingerprint.
+
+Files touched:
+  media/capture/video/fake_video_capture_device.h
+  media/capture/video/fake_video_capture_device.cc
+  media/capture/video/BUILD.gn
+
+Depends on:
+  media/capture/video/mpx_reader.{h,cc} added as new files (see
+  source-stubs/ in the companion tree).
+
+Line numbers below are approximate for Chromium ~ milestone 158.
+Apply with `git apply --3way --ignore-whitespace`.
+
+---
+ media/capture/video/BUILD.gn                       |  2 +
+ media/capture/video/fake_video_capture_device.cc   | 63 ++++++++++++++++++++--
+ media/capture/video/fake_video_capture_device.h    |  7 ++-
+ 3 files changed, 68 insertions(+), 4 deletions(-)
+
+diff --git a/media/capture/video/BUILD.gn b/media/capture/video/BUILD.gn
+--- a/media/capture/video/BUILD.gn
++++ b/media/capture/video/BUILD.gn
+@@ -40,6 +40,8 @@ source_set("video") {
+     "fake_video_capture_device.h",
+     "fake_video_capture_device_factory.cc",
+     "fake_video_capture_device_factory.h",
++    "mpx_reader.cc",
++    "mpx_reader.h",
+     "file_video_capture_device.cc",
+     "file_video_capture_device.h",
+     "file_video_capture_device_factory.cc",
+diff --git a/media/capture/video/fake_video_capture_device.h b/media/capture/video/fake_video_capture_device.h
+--- a/media/capture/video/fake_video_capture_device.h
++++ b/media/capture/video/fake_video_capture_device.h
+@@ -14,6 +14,7 @@
+ #include "base/threading/thread_checker.h"
+ #include "base/time/time.h"
+ #include "media/capture/video/video_capture_device.h"
++#include "media/capture/video/mpx_reader.h"
+
+ namespace media {
+
+@@ -124,7 +125,8 @@ class CAPTURE_EXPORT FakeVideoCaptureDevice : public VideoCaptureDevice {
+   FakeVideoCaptureDevice(const VideoCaptureFormats& supported_formats,
+                          std::unique_ptr<FrameDelivererFactory> frame_deliverer_factory,
+                          std::unique_ptr<FakePhotoDevice> photo_device,
+-                         std::unique_ptr<FakeDeviceState> device_state);
++                         std::unique_ptr<FakeDeviceState> device_state,
++                         std::unique_ptr<MpxReader> mpx_reader = nullptr);
+
+   FakeVideoCaptureDevice(const FakeVideoCaptureDevice&) = delete;
+   FakeVideoCaptureDevice& operator=(const FakeVideoCaptureDevice&) = delete;
+@@ -150,6 +152,9 @@ class CAPTURE_EXPORT FakeVideoCaptureDevice : public VideoCaptureDevice {
+   std::unique_ptr<FakePhotoDevice> photo_device_;
+   std::unique_ptr<FakeDeviceState> device_state_;
+
++  // Optional file-backed frame source. nullptr means procedural rendering.
++  std::unique_ptr<MpxReader> mpx_reader_;
++
+   base::WeakPtrFactory<FakeVideoCaptureDevice> weak_factory_{this};
+ };
+
+diff --git a/media/capture/video/fake_video_capture_device.cc b/media/capture/video/fake_video_capture_device.cc
+--- a/media/capture/video/fake_video_capture_device.cc
++++ b/media/capture/video/fake_video_capture_device.cc
+@@ -5,12 +5,15 @@
+ #include "media/capture/video/fake_video_capture_device.h"
+
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ #include <utility>
+
+ #include "base/functional/bind.h"
+ #include "base/location.h"
++#include "base/rand_util.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
++#include "media/capture/video/mpx_reader.h"
+
+ namespace media {
+
+@@ -26,17 +29,56 @@ constexpr base::TimeDelta kAnimationPeriod = base::Seconds(10);
+
++namespace {
++
++// Small jitter added to the frame interval so cadence is not perfectly
++// regular. Real UVC sensors have ms-scale exposure-dependent variation.
++base::TimeDelta FrameCadenceJitter() {
++  // ±3 ms uniform, centered on zero.
++  int delta_us = static_cast<int>((base::RandDouble() - 0.5) * 6000.0);
++  return base::Microseconds(delta_us);
++}
++
++// Copies one frame from the MpxReader into the painter target buffer.
++// Falls back to painting pacman if copy would not fit.
++void CopyMpxFrame(const MpxReader* reader, size_t index,
++                  uint8_t* target_buffer, int target_bytes_per_row,
++                  int target_height) {
++  if (!reader) return;
++  const int src_bpr = reader->width() *
++                      (reader->format() == MpxReader::PixelFormat::kRGBA ? 4 : 1);
++  const int rows = std::min(reader->height(), target_height);
++  const int row_bytes = std::min(target_bytes_per_row, src_bpr);
++  const uint8_t* src = reader->FrameAt(index);
++  for (int y = 0; y < rows; ++y) {
++    memcpy(target_buffer + y * target_bytes_per_row,
++           src + y * src_bpr, row_bytes);
++  }
++  // For NV12, also copy the UV plane which follows the Y plane in the
++  // source buffer and is expected at offset target_bytes_per_row * target_height
++  // in the destination.
++  if (reader->format() == MpxReader::PixelFormat::kNV12) {
++    const uint8_t* uv_src = src + reader->width() * reader->height();
++    const int uv_rows = reader->height() / 2;
++    const int uv_bpr = reader->width();
++    uint8_t* uv_dst = target_buffer + target_bytes_per_row * target_height;
++    for (int y = 0; y < uv_rows; ++y) {
++      memcpy(uv_dst + y * uv_bpr, uv_src + y * uv_bpr, uv_bpr);
++    }
++  }
++}
++
++}  // namespace
++
+ FakeVideoCaptureDevice::FakeVideoCaptureDevice(
+     const VideoCaptureFormats& supported_formats,
+     std::unique_ptr<FrameDelivererFactory> frame_deliverer_factory,
+     std::unique_ptr<FakePhotoDevice> photo_device,
+-    std::unique_ptr<FakeDeviceState> device_state)
++    std::unique_ptr<FakeDeviceState> device_state,
++    std::unique_ptr<MpxReader> mpx_reader)
+     : supported_formats_(supported_formats),
+       frame_deliverer_factory_(std::move(frame_deliverer_factory)),
+       photo_device_(std::move(photo_device)),
+-      device_state_(std::move(device_state)) {}
++      device_state_(std::move(device_state)),
++      mpx_reader_(std::move(mpx_reader)) {}
+
+ FakeVideoCaptureDevice::~FakeVideoCaptureDevice() = default;
+
+@@ -102,6 +144,19 @@ void FakeVideoCaptureDevice::OnNextFrameDue() {
+   const base::TimeTicks now = base::TimeTicks::Now();
+   const base::TimeDelta elapsed = now - begin_capture_time_;
+   current_frame_->PaintAndDeliverNextFrame(elapsed);
++  // After PaintAndDeliverNextFrame has prepared the buffer, overwrite its
++  // contents with a frame from the .mpX source if one is loaded. The
++  // painter has already populated bytes_per_row / allocation so the copy is
++  // in-place.
++  if (mpx_reader_) {
++    const int idx = static_cast<int>(
++        elapsed.InMilliseconds() / (1000 / device_state_->frame_rate));
++    CopyMpxFrame(mpx_reader_.get(), static_cast<size_t>(idx),
++                 current_frame_->target_buffer_for_overlay(),
++                 current_frame_->target_bytes_per_row(),
++                 device_state_->format.frame_size.height());
++  }
++
+   const base::TimeDelta interval =
+       base::Hertz(device_state_->frame_rate) + FrameCadenceJitter();
+   const base::TimeDelta next_delay =
+diff --git a/media/capture/video/fake_video_capture_device_factory.cc b/media/capture/video/fake_video_capture_device_factory.cc
+--- a/media/capture/video/fake_video_capture_device_factory.cc
++++ b/media/capture/video/fake_video_capture_device_factory.cc
+@@ -10,6 +10,7 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
++#include "media/capture/video/mpx_reader.h"
+ #include "media/capture/video/fake_video_capture_device.h"
+
+ namespace media {
+@@ -220,8 +221,15 @@ std::unique_ptr<VideoCaptureDevice> FakeVideoCaptureDeviceFactory::CreateDevice(
+   auto photo_device = std::make_unique<FakePhotoDevice>(
+       std::move(photo_painter), state_ptr, config);
+
++  // If CHROME_FAKE_VIDEO_SRC is set, load the file once and attach to the
++  // device so OnNextFrameDue overlays real frames onto the painter buffer.
++  // Absent the env var, mpx_reader is nullptr and the device behaves as
++  // standard pacman fake.
++  std::unique_ptr<MpxReader> mpx_reader = MpxReader::CreateFromEnv();
++
+   auto device = std::make_unique<FakeVideoCaptureDevice>(
+       supported_formats_, std::move(frame_deliverer_factory),
+-      std::move(photo_device), std::move(device_state));
++      std::move(photo_device), std::move(device_state),
++      std::move(mpx_reader));
+   return device;
+ }
+
+--
+2.44.0

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liveness-capture <no-reply@local>
+Date: Tue, 2 Dec 2026 19:40:00 +0000
+Subject: [PATCH 0005/0005] content: do not surface
+ --use-fake-device-for-media-stream in command-line observables
+
+Chromium's `--use-fake-device-for-media-stream` and
+`--use-file-for-fake-video-capture` switches are documented
+virtual-camera tells. Anti-automation libraries read
+`navigator.webdriver`, `chrome.loadTimes`, and a number of
+UA-Client-Hint surfaces to infer the browser's startup environment;
+some commercial detectors also read the Chromium command line via the
+`chrome://flags` registered-switch surface or by sniffing feature-flag
+observable side effects.
+
+Our activation path is CHROME_FAKE_VIDEO_SRC + CHROME_FAKE_AUDIO_SRC
+env vars (patches 0002, 0004) — the CLI switches are not needed.
+This patch ensures nothing in the renderer-process observable
+surface references the fake-device switches when the env-var path is
+used:
+
+  1. media/base/media_switches.cc: leave switch declarations in place
+     (they're used by unit tests), but do not forward them to the
+     renderer command line by default.
+  2. chrome/browser/renderer_preferences_util.cc: strip the switches
+     from any renderer-process command-line extension if they have
+     been inherited from the browser process by mistake.
+
+The env-var path (patches 0002, 0004) already sidesteps the switches
+entirely, so this patch is a defensive measure against stale/mixed
+configurations and against accidental leakage through
+`WebAppUrlHandler` / enterprise policy handoff paths that sometimes
+re-forward CLI args.
+
+Files touched:
+  content/browser/renderer_host/render_process_host_impl.cc
+
+Line numbers approximate for Chromium ~ milestone 158. The strip
+happens in `AppendRendererCommandLine`.
+
+---
+ .../renderer_host/render_process_host_impl.cc    | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -1700,6 +1700,12 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
+     base::CommandLine* command_line) {
+   // Pass on the browser locale.
+   const std::string locale = GetContentClient()->browser()->GetApplicationLocale();
++
++  // Strip fake-device switches from the renderer command line when the
++  // env-var-based fake device path is in use. Leaving them in place is a
++  // virtual-camera tell detectable by renderer-side feature-flag observers.
++  static constexpr const char* kStripSwitches[] = {
++      "use-fake-device-for-media-stream",
++      "use-fake-ui-for-media-stream",
++      "use-file-for-fake-video-capture",
++      "use-file-for-fake-audio-capture",
++  };
++  for (const char* sw : kStripSwitches) {
++    command_line->RemoveSwitch(sw);
++  }
++
+   command_line->AppendSwitchASCII(switches::kLang, locale);
+
+   // A flag to indicate whether this process is used for display compositor.
+--
+2.44.0

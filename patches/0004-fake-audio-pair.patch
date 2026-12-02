@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liveness-capture <no-reply@local>
+Date: Tue, 2 Dec 2026 19:30:00 +0000
+Subject: [PATCH 0004/0005] media: FakeAudioInputStream reads WAV from env var
+
+When patch 0002 activates the fake video capture via CHROME_FAKE_VIDEO_SRC,
+any `getUserMedia({video: true, audio: true})` call still routes the audio
+side to a BeepingSource (default) or to an explicit CLI-switch-controlled
+file. If a liveness detector asks for the audio track and sees either a
+beep or pure silence, that's a one-bit tell the fake video device is not
+accompanied by a real mic.
+
+This patch adds a second env-var path, `CHROME_FAKE_AUDIO_SRC`, that
+makes `FakeAudioInputStream::ChooseSource()` return a looping file-backed
+`FileSource` before the existing CLI-switch branch is evaluated. The
+CLI switch continues to work for the upstream testing use case.
+
+Recommended source file: ambient room tone at 48 kHz 16-bit mono, −40
+to −30 dBFS, 10+ seconds long, looped. Not pure silence (real mic noise
+floor is never zero) and not voice (would need lip-sync to match face).
+
+Files touched:
+  media/audio/fake_audio_input_stream.cc
+
+Line numbers below approximate for Chromium ~ milestone 158.
+
+---
+ media/audio/fake_audio_input_stream.cc | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/media/audio/fake_audio_input_stream.cc b/media/audio/fake_audio_input_stream.cc
+--- a/media/audio/fake_audio_input_stream.cc
++++ b/media/audio/fake_audio_input_stream.cc
+@@ -12,6 +12,7 @@
+ #include "base/check.h"
+ #include "base/command_line.h"
++#include "base/environment.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/time/time.h"
+@@ -23,6 +24,8 @@ namespace media {
+
+ namespace {
+
++constexpr char kFakeAudioSrcEnv[] = "CHROME_FAKE_AUDIO_SRC";
++
+ // Determines the source to be used based on CLI args and the media::audio_switches.
+ std::unique_ptr<AudioSource> ChooseSource(const AudioParameters& params) {
+   DCHECK(AudioManager::Get()->GetTaskRunner()->BelongsToCurrentThread());
++
++  // First priority: CHROME_FAKE_AUDIO_SRC env var. This is the activation
++  // path paired with CHROME_FAKE_VIDEO_SRC in patch 0002 — avoids the
++  // --use-file-for-fake-audio-capture CLI switch which, combined with
++  // --use-fake-device-for-media-stream, is a documented tell.
++  {
++    auto env = base::Environment::Create();
++    std::string path;
++    if (env->GetVar(kFakeAudioSrcEnv, &path) && !path.empty()) {
++      // Match the CLI-switch behaviour: file path with optional "%noloop".
++      // Default here is to loop, so no noloop suffix is used.
++      const base::FilePath wav = base::FilePath::FromUTF8Unsafe(path);
++      return std::make_unique<FileSource>(params, wav, /*loop=*/true);
++    }
++  }
++
++  // Original CLI-switch branch — preserved for upstream testing use.
+   const base::CommandLine* cmd_line = base::CommandLine::ForCurrentProcess();
+   if (cmd_line->HasSwitch(switches::kUseFileForFakeAudioCapture)) {
+     base::FilePath::StringType file_name =
+--
+2.44.0

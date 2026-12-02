@@ -1,0 +1,19 @@
+# Build output and large artifacts — never push to repo.
+dist/
+results/
+*.tar.gz
+*.tgz
+
+# Local Chromium source tree (fetched by scripts/build.sh on build host).
+src/
+depot_tools/
+
+# Editor / OS noise.
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Local .mpx capture files (bulky, kept outside repo).
+*.mpx
+*.wav

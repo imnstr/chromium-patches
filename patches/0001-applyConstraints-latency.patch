@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liveness-capture <no-reply@local>
+Date: Tue, 2 Dec 2026 19:00:00 +0000
+Subject: [PATCH 0001/0005] blink: realistic latency in applyConstraints
+ resolve/reject
+
+ApplyConstraintsProcessor::ApplyConstraintsSucceeded and its sibling
+failure helpers (ApplyConstraintsFailed, CannotApplyConstraints)
+currently schedule the JS-visible resolve/reject through a zero-delay
+PostTask. Real USB camera driver reconfiguration takes ms-scale time;
+a browser that reports success or failure in sub-millisecond time is
+a documented virtual-camera discriminator (Verigram, arXiv:2512.10653,
+Dec 2025 — AUC-ROC > 0.9 using primarily `applyConstraints` round-trip
+timing as the discriminative feature).
+
+Replace PostTask with PostDelayedTask whose delay is drawn from a
+Gaussian around 25 ms (σ ≈ 8 ms, clamped to [8, 60] ms), with a 1 %
+probability of a 100–300 ms outlier simulating a driver resync. The
+same latency function is reused for failure paths so rejection timing
+also looks realistic.
+
+File touched:
+  third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
+
+No header change needed. Added includes: base/rand_util.h, base/time/time.h,
+<cmath>. Line numbers below are approximate for Chromium ~ milestone 158
+stable; apply with `git apply --3way --ignore-whitespace` (see scripts/build.sh).
+
+---
+ .../mediastream/apply_constraints_processor.cc       | 44 ++++++++++++++---
+ 1 file changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc b/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
+--- a/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
+@@ -5,8 +5,11 @@
+ #include "third_party/blink/renderer/modules/mediastream/apply_constraints_processor.h"
+
++#include <cmath>
+ #include <utility>
+
+ #include "base/location.h"
++#include "base/rand_util.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "third_party/blink/public/platform/modules/mediastream/web_media_stream_source.h"
+ #include "third_party/blink/public/platform/modules/mediastream/web_platform_media_stream_source.h"
+@@ -28,6 +31,28 @@
+
+ namespace blink {
+
++namespace {
++
++// Returns a realistic UVC applyConstraints reconfiguration latency.
++// Driver reconfiguration on a real USB webcam takes milliseconds —
++// reporting instant success is a documented virtual-camera tell.
++// Distribution: Gaussian around 25 ms (σ ≈ 8 ms) clamped to [8, 60] ms,
++// plus a 1 % probability of a 100–300 ms outlier (driver resync).
++base::TimeDelta ApplyConstraintsLatency() {
++  if (base::RandDouble() < 0.01) {
++    return base::Milliseconds(100 +
++                              static_cast<int>(base::RandDouble() * 200.0));
++  }
++  double u1 = std::max(base::RandDouble(), 1e-6);
++  double u2 = base::RandDouble();
++  double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265 * u2);
++  double ms = 25.0 + 8.0 * z;
++  if (ms < 8.0) ms = 8.0;
++  if (ms > 60.0) ms = 60.0;
++  return base::Milliseconds(static_cast<int>(ms));
++}
++
++}  // namespace
++
+ ApplyConstraintsProcessor::ApplyConstraintsProcessor(
+     LocalFrame* frame,
+     MediaDevicesDispatcherCallback media_devices_dispatcher_cb,
+@@ -322,27 +347,33 @@ void ApplyConstraintsProcessor::ApplyConstraintsSucceeded() {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  task_runner_->PostTask(
++  task_runner_->PostDelayedTask(
+       FROM_HERE,
+       blink::BindOnce(
+           &ApplyConstraintsProcessor::CleanupRequest, WrapWeakPersistent(this),
+           blink::BindOnce(&RequestSucceeded,
+-                          WrapPersistent(current_request_.Get()))));
++                          WrapPersistent(current_request_.Get()))),
++      ApplyConstraintsLatency());
+ }
+
+ void ApplyConstraintsProcessor::ApplyConstraintsFailed(const char* failed_constraint_name) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  task_runner_->PostTask(
++  task_runner_->PostDelayedTask(
+       FROM_HERE,
+       blink::BindOnce(
+           &ApplyConstraintsProcessor::CleanupRequest, WrapWeakPersistent(this),
+           blink::BindOnce(&RequestFailed,
+                           WrapPersistent(current_request_.Get()),
+-                          String(failed_constraint_name))));
++                          String(failed_constraint_name))),
++      ApplyConstraintsLatency());
+ }
+
+ void ApplyConstraintsProcessor::CannotApplyConstraints(const String& message) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  task_runner_->PostTask(
++  task_runner_->PostDelayedTask(
+       FROM_HERE,
+       blink::BindOnce(
+           &ApplyConstraintsProcessor::CleanupRequest, WrapWeakPersistent(this),
+           blink::BindOnce(&CannotApplyConstraintsCallback,
+                           WrapPersistent(current_request_.Get()),
+-                          message)));
++                          message)),
++      ApplyConstraintsLatency());
+ }
+
+--
+2.44.0

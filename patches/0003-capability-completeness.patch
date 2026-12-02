@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liveness-capture <no-reply@local>
+Date: Tue, 2 Dec 2026 19:20:00 +0000
+Subject: [PATCH 0003/0005] media: fill empty capability ranges in fake
+ PhotoState with C920 baseline values
+
+`FakePhotoDevice::GetPhotoState` currently publishes empty
+`mojom::Range::New()` for `color_temperature`, `brightness`, `contrast`,
+`saturation`, `sharpness`, and `exposure_compensation`, and omits
+`supported_white_balance_modes`. A JS caller reading
+`MediaStreamTrack.getCapabilities()` sees a UVC surface with large
+visible holes — unusual for any mass-market USB webcam.
+
+The arXiv 2512.10653 paper focuses on `width/height/fps` probing but
+notes that broader capability inventory is used by vendor detectors
+as a secondary feature (also confirmed by BotBrowser's published
+patch-area README listing audio / canvas / WebGL / fonts / MediaDevices
+as fingerprint surfaces). Fill these ranges with values taken from a
+reference Logitech HD Pro Webcam C920 UVC descriptor dump (see
+`c920_capability_baseline.h`).
+
+Values:
+  color_temperature     2800 .. 6500 K,  step 10,    default 4000
+  brightness            -64  ..   64,    step 1,     default 0
+  contrast               0   ..   95,    step 1,     default 32
+  saturation             0   ..  100,    step 1,     default 70
+  sharpness              1   ..    7,    step 1,     default 4
+  exposure_compensation -2.0 ..  2.0 EV, step 0.166, default 0
+  supports_torch        false (C920 has none — do not fake)
+  supported_white_balance_modes {MANUAL, CONTINUOUS}
+
+Files touched:
+  media/capture/video/fake_video_capture_device.cc
+  media/capture/video/BUILD.gn  (add baseline header to source set)
+
+New file:
+  media/capture/video/c920_capability_baseline.h (see source-stubs/)
+
+Line numbers below approximate for Chromium ~ milestone 158.
+
+---
+ media/capture/video/BUILD.gn                      |  1 +
+ media/capture/video/fake_video_capture_device.cc  | 48 ++++++++++++++++---
+ 2 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/media/capture/video/BUILD.gn b/media/capture/video/BUILD.gn
+--- a/media/capture/video/BUILD.gn
++++ b/media/capture/video/BUILD.gn
+@@ -36,6 +36,7 @@ source_set("video") {
+   sources = [
+     "blob_utils.cc",
+     "blob_utils.h",
++    "c920_capability_baseline.h",
+     "fake_video_capture_device.cc",
+     "fake_video_capture_device.h",
+     "fake_video_capture_device_factory.cc",
+diff --git a/media/capture/video/fake_video_capture_device.cc b/media/capture/video/fake_video_capture_device.cc
+--- a/media/capture/video/fake_video_capture_device.cc
++++ b/media/capture/video/fake_video_capture_device.cc
+@@ -15,6 +15,7 @@
+ #include "base/rand_util.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
++#include "media/capture/video/c920_capability_baseline.h"
+ #include "media/capture/video/mpx_reader.h"
+
+ namespace media {
+@@ -488,14 +489,25 @@ void FakePhotoDevice::GetPhotoState(
+   mojom::PhotoStatePtr photo_state = mojom::CreateEmptyPhotoState();
+   photo_state->current_white_balance_mode = mojom::MeteringMode::NONE;
++  photo_state->supported_white_balance_modes.push_back(
++      mojom::MeteringMode::MANUAL);
++  photo_state->supported_white_balance_modes.push_back(
++      mojom::MeteringMode::CONTINUOUS);
++  photo_state->current_white_balance_mode = mojom::MeteringMode::CONTINUOUS;
++
+   photo_state->supported_exposure_modes.push_back(mojom::MeteringMode::MANUAL);
+   photo_state->supported_exposure_modes.push_back(
+       mojom::MeteringMode::CONTINUOUS);
+   photo_state->current_exposure_mode = fake_device_state_->exposure_mode;
++
+   photo_state->exposure_compensation = mojom::Range::New();
++  photo_state->exposure_compensation->min = c920::kExposureCompMin;
++  photo_state->exposure_compensation->max = c920::kExposureCompMax;
++  photo_state->exposure_compensation->step = c920::kExposureCompStep;
++  photo_state->exposure_compensation->current = c920::kExposureCompDefault;
++
+   photo_state->exposure_time = mojom::Range::New();
+   photo_state->exposure_time->current = fake_device_state_->exposure_time;
+   photo_state->exposure_time->max = kMaxExposureTime;
+   photo_state->exposure_time->min = kMinExposureTime;
+   photo_state->exposure_time->step = kExposureTimeStep;
+-  photo_state->color_temperature = mojom::Range::New();
++
++  photo_state->color_temperature = mojom::Range::New();
++  photo_state->color_temperature->min = c920::kColorTempMin;
++  photo_state->color_temperature->max = c920::kColorTempMax;
++  photo_state->color_temperature->step = c920::kColorTempStep;
++  photo_state->color_temperature->current = c920::kColorTempDefault;
++
+   photo_state->iso = mojom::Range::New();
+   photo_state->iso->current = 100.0;
+@@ -504,12 +516,33 @@ void FakePhotoDevice::GetPhotoState(
+   photo_state->iso->step = 0.0;
+-  photo_state->brightness = media::mojom::Range::New();
+-  photo_state->contrast = media::mojom::Range::New();
+-  photo_state->saturation = media::mojom::Range::New();
+-  photo_state->sharpness = media::mojom::Range::New();
++
++  photo_state->brightness = media::mojom::Range::New();
++  photo_state->brightness->min = c920::kBrightnessMin;
++  photo_state->brightness->max = c920::kBrightnessMax;
++  photo_state->brightness->step = c920::kBrightnessStep;
++  photo_state->brightness->current = c920::kBrightnessDefault;
++
++  photo_state->contrast = media::mojom::Range::New();
++  photo_state->contrast->min = c920::kContrastMin;
++  photo_state->contrast->max = c920::kContrastMax;
++  photo_state->contrast->step = c920::kContrastStep;
++  photo_state->contrast->current = c920::kContrastDefault;
++
++  photo_state->saturation = media::mojom::Range::New();
++  photo_state->saturation->min = c920::kSaturationMin;
++  photo_state->saturation->max = c920::kSaturationMax;
++  photo_state->saturation->step = c920::kSaturationStep;
++  photo_state->saturation->current = c920::kSaturationDefault;
++
++  photo_state->sharpness = media::mojom::Range::New();
++  photo_state->sharpness->min = c920::kSharpnessMin;
++  photo_state->sharpness->max = c920::kSharpnessMax;
++  photo_state->sharpness->step = c920::kSharpnessStep;
++  photo_state->sharpness->current = c920::kSharpnessDefault;
++
+   // Pan / tilt / zoom are populated below only if config_.control_support
+   // is enabled — leave as upstream.
+
+-  photo_state->supports_torch = false;
++  // C920 has no torch. Do not fabricate one — a torch surface that does
++  // not match any OS-level camera torch capability is itself a signal.
++  photo_state->supports_torch = c920::kSupportsTorch;
+   photo_state->torch = false;
+   photo_state->red_eye_reduction = mojom::RedEyeReduction::NEVER;
+--
+2.44.0
