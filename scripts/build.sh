@@ -81,27 +81,15 @@ if [[ $REBUILD_ONLY -eq 0 ]]; then
   cp -v "$STUBS_DIR/c920_capability_baseline.h" media/capture/video/c920_capability_baseline.h
 fi
 
-# Step 4 — apply patches
+# Step 4 — apply edits via anchor-based Python script (more robust than unified-diff)
 if [[ $REBUILD_ONLY -eq 0 ]]; then
-  echo "[build] apply patches from $PATCHES_DIR"
+  echo "[build] apply edits via scripts/apply_patches.py"
   # Reset any prior patch state so re-runs are reproducible.
-  git -C . stash push --include-untracked -m "pre-liveness-patches" >/dev/null 2>&1 || true
-  for p in "$PATCHES_DIR"/0001-*.patch \
-           "$PATCHES_DIR"/0002-*.patch \
-           "$PATCHES_DIR"/0003-*.patch \
-           "$PATCHES_DIR"/0004-*.patch \
-           "$PATCHES_DIR"/0005-*.patch; do
-    [[ -f "$p" ]] || { echo "[build] missing patch: $p" >&2; exit 2; }
-    echo "[build] applying $(basename "$p")"
-    # --recount: ignore line-count numbers in @@ hunks, re-derive from context.
-    # --3way:    fall back to 3-way merge when context drifts.
-    # --ignore-whitespace: tolerate stray whitespace in hunks.
-    if ! git apply --recount --3way --ignore-whitespace "$p"; then
-      echo "[build] patch failed: $p" >&2
-      echo "[build] read $(basename "$p" .patch).NOTES.md for anchor hints" >&2
-      exit 2
-    fi
-  done
+  git -C . reset --hard HEAD >/dev/null 2>&1 || true
+  if ! python3 "$ROOT/scripts/apply_patches.py" "$WORKDIR/src"; then
+    echo "[build] apply_patches.py failed" >&2
+    exit 2
+  fi
 fi
 
 # Step 5 — gn gen
