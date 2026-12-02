@@ -313,9 +313,11 @@ def edits_0004_audio_env_var():
           DCHECK(capture_thread_->task_runner()->BelongsToCurrentThread());
           {
             auto env = base::Environment::Create();
-            std::string env_path;
-            if (env->GetVar("CHROME_FAKE_AUDIO_SRC", &env_path) && !env_path.empty()) {
-              const base::FilePath wav = base::FilePath::FromUTF8Unsafe(env_path);
+            std::optional<std::string> env_path =
+                env->GetVar("CHROME_FAKE_AUDIO_SRC");
+            if (env_path && !env_path->empty()) {
+              const base::FilePath wav =
+                  base::FilePath::FromUTF8Unsafe(*env_path);
               return std::make_unique<FileSource>(params_, wav, /*loop=*/true);
             }
           }''')

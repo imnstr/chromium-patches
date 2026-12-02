@@ -18,6 +18,7 @@
 
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/environment.h"
@@ -48,11 +49,11 @@ size_t RGBAFrameSize(int w, int h) {
 // static
 std::unique_ptr<MpxReader> MpxReader::CreateFromEnv() {
   auto env = base::Environment::Create();
-  std::string path;
-  if (!env->GetVar(kEnvVar, &path) || path.empty()) {
+  std::optional<std::string> path = env->GetVar(kEnvVar);
+  if (!path || path->empty()) {
     return nullptr;
   }
-  return CreateFromPath(base::FilePath::FromUTF8Unsafe(path));
+  return CreateFromPath(base::FilePath::FromUTF8Unsafe(*path));
 }
 
 // static
