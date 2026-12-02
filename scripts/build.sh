@@ -93,7 +93,10 @@ if [[ $REBUILD_ONLY -eq 0 ]]; then
            "$PATCHES_DIR"/0005-*.patch; do
     [[ -f "$p" ]] || { echo "[build] missing patch: $p" >&2; exit 2; }
     echo "[build] applying $(basename "$p")"
-    if ! git apply --3way --ignore-whitespace "$p"; then
+    # --recount: ignore line-count numbers in @@ hunks, re-derive from context.
+    # --3way:    fall back to 3-way merge when context drifts.
+    # --ignore-whitespace: tolerate stray whitespace in hunks.
+    if ! git apply --recount --3way --ignore-whitespace "$p"; then
       echo "[build] patch failed: $p" >&2
       echo "[build] read $(basename "$p" .patch).NOTES.md for anchor hints" >&2
       exit 2
