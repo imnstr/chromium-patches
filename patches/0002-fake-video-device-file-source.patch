@@ -210,5 +210,3 @@ diff --git a/media/capture/video/fake_video_capture_device_factory.cc b/media/ca
    return device;
  }
 
---
-2.44.0

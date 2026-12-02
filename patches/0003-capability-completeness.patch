@@ -140,5 +140,3 @@ diff --git a/media/capture/video/fake_video_capture_device.cc b/media/capture/vi
 +  photo_state->supports_torch = c920::kSupportsTorch;
    photo_state->torch = false;
    photo_state->red_eye_reduction = mojom::RedEyeReduction::NEVER;
---
-2.44.0

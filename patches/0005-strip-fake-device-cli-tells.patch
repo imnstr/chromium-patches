@@ -66,5 +66,3 @@ diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content
    command_line->AppendSwitchASCII(switches::kLang, locale);
 
    // A flag to indicate whether this process is used for display compositor.
---
-2.44.0
