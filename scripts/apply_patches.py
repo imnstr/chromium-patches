@@ -177,10 +177,12 @@ def edits_0002_fake_video_device_wiring():
     # The actual OnNextFrameDue overlay wiring is deliberately deferred
     # until we can verify the live ctor in the running build.
 
-    # BUILD.gn — register the two new source files in the sources list.
+    # BUILD.gn lives at media/capture/BUILD.gn (verified on M158), not at
+    # media/capture/video/. Entries in the sources list are prefixed with
+    # "video/" and use 4-space indent.
     gn_candidates = [
-        "media/capture/video/BUILD.gn",   # common location
-        "media/capture/BUILD.gn",         # possible consolidation
+        "media/capture/BUILD.gn",
+        "media/capture/video/BUILD.gn",   # fallback if ever split
     ]
     p = resolve_file(gn_candidates)
     if p is None:
@@ -188,14 +190,17 @@ def edits_0002_fake_video_device_wiring():
                f"candidates={gn_candidates}; stubs still copied")
     else:
         txt = p.read_text()
-        if 'mpx_reader.cc' in txt:
-            record("0002a_build_gn", "SKIPPED", "mpx_reader.cc already listed")
+        if '"video/mpx_reader.cc"' in txt or '"mpx_reader.cc"' in txt:
+            record("0002a_build_gn", "SKIPPED", "mpx_reader entries already listed")
         else:
             anchors = [
+                '    "video/fake_video_capture_device_factory.h",',
+                '    "video/fake_video_capture_device_factory.cc",',
+                '    "video/fake_video_capture_device.h",',
+                '    "video/fake_video_capture_device.cc",',
+                # legacy fallbacks (no video/ prefix)
                 '"fake_video_capture_device_factory.h",',
-                '"fake_video_capture_device_factory.cc",',
                 '"fake_video_capture_device.h",',
-                '"fake_video_capture_device.cc",',
             ]
             found = None
             for a in anchors:
@@ -204,13 +209,15 @@ def edits_0002_fake_video_device_wiring():
                     break
             if found is None:
                 record("0002a_build_gn", "WARN_NO_ANCHOR",
-                       "no fake_video_capture_device.* entry in BUILD.gn")
+                       "no fake_video_capture_device entry in BUILD.gn")
             else:
-                new_txt = txt.replace(
-                    found,
-                    found + '\n    "mpx_reader.cc",\n    "mpx_reader.h",',
-                    1,
+                prefix = 'video/' if found.startswith('    "video/') else ''
+                indent = '    ' if found.startswith('    ') else ''
+                add = (
+                    f'\n{indent}"{prefix}mpx_reader.cc",'
+                    f'\n{indent}"{prefix}mpx_reader.h",'
                 )
+                new_txt = txt.replace(found, found + add, 1)
                 p.write_text(new_txt)
                 record("0002a_build_gn", "APPLIED", f"{p.name}")
 
@@ -221,11 +228,13 @@ def edits_0002_fake_video_device_wiring():
                 '#include "media/capture/video/mpx_reader.h"\n',
                 marker='#include "media/capture/video/mpx_reader.h"')
 
+    # Factory .cc includes fake_video_capture_device_factory.h (self-header),
+    # not fake_video_capture_device.h. Anchor on the self-header.
     fac = ["media/capture/video/fake_video_capture_device_factory.cc"]
     edit_string("0002c_factory_include", fac,
-                '#include "media/capture/video/fake_video_capture_device.h"\n',
-                '#include "media/capture/video/mpx_reader.h"\n'
-                '#include "media/capture/video/fake_video_capture_device.h"\n',
+                '#include "media/capture/video/fake_video_capture_device_factory.h"\n',
+                '#include "media/capture/video/fake_video_capture_device_factory.h"\n'
+                '#include "media/capture/video/mpx_reader.h"\n',
                 marker='#include "media/capture/video/mpx_reader.h"')
 
 
@@ -278,6 +287,7 @@ def edits_0004_audio_env_var():
         return
 
     changed = False
+    # Add base/environment.h after base/command_line.h.
     if '#include "base/environment.h"' not in txt:
         anchor = '#include "base/command_line.h"'
         if anchor in txt:
@@ -287,20 +297,26 @@ def edits_0004_audio_env_var():
                 1,
             )
             changed = True
+        else:
+            record("0004_audio_include", "WARN_NO_ANCHOR",
+                   "base/command_line.h not found")
 
+    # Actual ChooseSource (M158): no parameter, uses params_ member.
+    # Signature: std::unique_ptr<AudioSourceCallback> FakeAudioInputStream::ChooseSource() {
+    # First body line: DCHECK(capture_thread_->task_runner()->BelongsToCurrentThread());
     head_old = (
-        'ChooseSource(const AudioParameters& params) {\n'
-        '  DCHECK(AudioManager::Get()->GetTaskRunner()->BelongsToCurrentThread());'
+        'FakeAudioInputStream::ChooseSource() {\n'
+        '  DCHECK(capture_thread_->task_runner()->BelongsToCurrentThread());'
     )
     head_new = textwrap.dedent('''\
-        ChooseSource(const AudioParameters& params) {
-          DCHECK(AudioManager::Get()->GetTaskRunner()->BelongsToCurrentThread());
+        FakeAudioInputStream::ChooseSource() {
+          DCHECK(capture_thread_->task_runner()->BelongsToCurrentThread());
           {
             auto env = base::Environment::Create();
             std::string env_path;
             if (env->GetVar("CHROME_FAKE_AUDIO_SRC", &env_path) && !env_path.empty()) {
               const base::FilePath wav = base::FilePath::FromUTF8Unsafe(env_path);
-              return std::make_unique<FileSource>(params, wav, /*loop=*/true);
+              return std::make_unique<FileSource>(params_, wav, /*loop=*/true);
             }
           }''')
     if head_old in txt:
@@ -327,31 +343,34 @@ def edits_0005_strip_fake_switches():
         record("0005_strip", "SKIPPED", "already applied")
         return
 
-    anchor_re = re.compile(
-        r'(void\s+RenderProcessHostImpl::AppendRendererCommandLine\([^)]*\)[^{]*\{)',
-        re.DOTALL,
-    )
-    m = anchor_re.search(txt)
-    if not m:
+    # Use the unique comment `// Pass on the browser locale.` inside
+    # AppendRendererCommandLine as the anchor — scoping by function name
+    # alone is fragile since `const std::string locale =` also appears in
+    # SetRunRendererInProcess.
+    unique_anchor = '  // Pass on the browser locale.\n'
+    if unique_anchor not in txt:
         record("0005_strip", "WARN_NO_ANCHOR",
-               "AppendRendererCommandLine not found")
+               "// Pass on the browser locale. comment not found")
         return
 
-    strip_block = textwrap.dedent('''
-
-      // strip fake-device switches from renderer command line
-      static constexpr const char* kStripSwitches[] = {
-          "use-fake-device-for-media-stream",
-          "use-fake-ui-for-media-stream",
-          "use-file-for-fake-video-capture",
-          "use-file-for-fake-audio-capture",
-      };
-      for (const char* sw : kStripSwitches) {
-        command_line->RemoveSwitch(sw);
-      }
-    ''')
-    insert_at = m.end()
-    new_txt = txt[:insert_at] + strip_block + txt[insert_at:]
+    strip_block = (
+        '  // strip fake-device switches from renderer command line\n'
+        '  static constexpr const char* kStripSwitches[] = {\n'
+        '      "use-fake-device-for-media-stream",\n'
+        '      "use-fake-ui-for-media-stream",\n'
+        '      "use-file-for-fake-video-capture",\n'
+        '      "use-file-for-fake-audio-capture",\n'
+        '  };\n'
+        '  for (const char* sw : kStripSwitches) {\n'
+        '    command_line->RemoveSwitch(sw);\n'
+        '  }\n\n'
+    )
+    # Insert the strip block just before the locale-passing block.
+    new_txt = txt.replace(
+        unique_anchor,
+        strip_block + unique_anchor,
+        1,
+    )
     p.write_text(new_txt)
     record("0005_strip", "APPLIED", p.name)
 
