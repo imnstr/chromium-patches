@@ -262,6 +262,208 @@ def edits_0002_fake_video_device_wiring():
         marker='"CHROME_FAKE_VIDEO_SRC"',
     )
 
+    # 0002e: inject MpxReader-based frame overlay at the top of
+    # PacmanFramePainter::PaintFrame. Only activates for NV12 target
+    # pixel format; otherwise falls through to default pacman painting.
+    cc = ["media/capture/video/fake_video_capture_device.cc"]
+    edit_string(
+        "0002e_painter_includes",
+        cc,
+        before='#include "media/capture/video/fake_video_capture_device.h"\n',
+        after='#include "media/capture/video/fake_video_capture_device.h"\n'
+              '#include <atomic>\n'
+              '#include <cstring>\n'
+              '#include "base/no_destructor.h"\n'
+              '#include "media/capture/video/mpx_reader.h"\n',
+        marker='media/capture/video/mpx_reader.h',
+    )
+    # PacmanFramePainter::PaintFrame signature in M158:
+    #   void PacmanFramePainter::PaintFrame(base::TimeDelta elapsed_time,
+    #                                       uint8_t* target_buffer,
+    #                                       int bytes_per_row)
+    # Anchor on the full signature + opening brace.
+    anchor_before = ('void PacmanFramePainter::PaintFrame('
+                     'base::TimeDelta elapsed_time,\n'
+                     '                                    uint8_t* target_buffer,\n'
+                     '                                    int bytes_per_row) {')
+    # Overlay handles BOTH I420 (default FakeDevice format) and NV12. Reader
+    # stores NV12 in-memory; for I420 we de-interleave UV on the fly.
+    anchor_after = anchor_before + (
+        '\n'
+        '  // 0002e overlay: copy frames from CHROME_FAKE_VIDEO_SRC when set.\n'
+        '  {\n'
+        '    static base::NoDestructor<std::unique_ptr<media::MpxReader>>\n'
+        '        g_overlay(media::MpxReader::CreateFromEnv());\n'
+        '    if (*g_overlay && (pixel_format_ == PIXEL_FORMAT_NV12 ||\n'
+        '                       pixel_format_ == PIXEL_FORMAT_I420)) {\n'
+        '      static std::atomic<size_t> frame_idx{0};\n'
+        '      const auto& r = **g_overlay;\n'
+        '      const int w = r.width();\n'
+        '      const int h = r.height();\n'
+        '      const uint8_t* src = r.FrameAt(\n'
+        '          frame_idx.fetch_add(1, std::memory_order_relaxed));\n'
+        '      const int copy_w = std::min(w, bytes_per_row);\n'
+        '      for (int y = 0; y < h; ++y) {\n'
+        '        std::memcpy(target_buffer + y * bytes_per_row,\n'
+        '                    src + y * w, copy_w);\n'
+        '      }\n'
+        '      const uint8_t* uv_src = src + w * h;\n'
+        '      if (pixel_format_ == PIXEL_FORMAT_NV12) {\n'
+        '        uint8_t* uv_dst = target_buffer + h * bytes_per_row;\n'
+        '        for (int y = 0; y < h / 2; ++y) {\n'
+        '          std::memcpy(uv_dst + y * bytes_per_row,\n'
+        '                      uv_src + y * w, copy_w);\n'
+        '        }\n'
+        '      } else {\n'
+        '        // PIXEL_FORMAT_I420: de-interleave UV into separate U then V\n'
+        '        // planes of W/2 x H/2 each, placed right after the Y plane.\n'
+        '        const int uv_w = w / 2;\n'
+        '        uint8_t* u_dst = target_buffer + h * bytes_per_row;\n'
+        '        uint8_t* v_dst = u_dst + (h / 2) * (bytes_per_row / 2);\n'
+        '        const int uv_row = bytes_per_row / 2;\n'
+        '        for (int y = 0; y < h / 2; ++y) {\n'
+        '          const uint8_t* row = uv_src + y * w;  // interleaved UV\n'
+        '          uint8_t* ur = u_dst + y * uv_row;\n'
+        '          uint8_t* vr = v_dst + y * uv_row;\n'
+        '          for (int x = 0; x < uv_w; ++x) {\n'
+        '            ur[x] = row[2 * x];\n'
+        '            vr[x] = row[2 * x + 1];\n'
+        '          }\n'
+        '        }\n'
+        '      }\n'
+        '      return;\n'
+        '    }\n'
+        '  }'
+    )
+    edit_string(
+        "0002e_painter_overlay",
+        cc,
+        before=anchor_before,
+        after=anchor_after,
+        marker='// 0002e overlay: copy frames from CHROME_FAKE_VIDEO_SRC',
+    )
+
+
+def edits_0006_device_label():
+    """
+    Replace "fake_device_%d" / "/dev/video%d" with realistic C920 identifiers
+    so navigator.mediaDevices.enumerateDevices()[*].label does not scream
+    "I am Chromium's fake device factory".
+    """
+    fac = ["media/capture/video/fake_video_capture_device_factory.cc"]
+    # display_name — the user-visible label
+    edit_string(
+        "0006a_display_name",
+        fac,
+        before='"fake_device_%d"',
+        after='"HD Pro Webcam C920 (046d:082d)"',
+        marker='HD Pro Webcam C920',
+    )
+    # device_id — the stable device identifier (per device index)
+    edit_string(
+        "0006b_device_id",
+        fac,
+        before='"/dev/video%d"',
+        after='"046d:082d-c920-realtek-cam0"',
+        marker='046d:082d-c920-realtek',
+    )
+    # model_id — USB VID:PID-like identifier
+    edit_string(
+        "0006c_model_id",
+        fac,
+        before='"fake_device"',  # occasionally used as model_id literal
+        after='"046d:082d"',
+        marker='046d:082d',
+    )
+
+
+def edits_0007_webgl_vendor_renderer():
+    """
+    Patch Blink WebGL's getParameter to return innocuous UNMASKED_VENDOR_WEBGL
+    and UNMASKED_RENDERER_WEBGL strings regardless of the actual GPU. On a VM
+    these would otherwise read "VMware, Inc." / "SwiftShader" / "ANGLE (VMware,
+    SVGA3D; build RELEASE; ...)" — a dead giveaway.
+
+    Returns strings that match a common Intel integrated GPU on Windows.
+    """
+    cc = [
+        "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
+    ]
+    # getParameter switch typically has:
+    #   case GL_UNMASKED_RENDERER_WEBGL:
+    #     return WebGLAny(script_state, String(ContextGL()->GetString(GL_RENDERER)));
+    # We prepend a return of a constant string before the ContextGL() call.
+    edit_string(
+        "0007a_unmasked_renderer",
+        cc,
+        before='case GL_UNMASKED_RENDERER_WEBGL:',
+        after='case GL_UNMASKED_RENDERER_WEBGL:\n'
+              '      return WebGLAny(script_state, String("ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.8577)"));',
+        marker='Intel(R) UHD Graphics 620 Direct3D11',
+    )
+    edit_string(
+        "0007b_unmasked_vendor",
+        cc,
+        before='case GL_UNMASKED_VENDOR_WEBGL:',
+        after='case GL_UNMASKED_VENDOR_WEBGL:\n'
+              '      return WebGLAny(script_state, String("Google Inc. (Intel)"));',
+        marker='Google Inc. (Intel)',
+    )
+    # Plain GL_VENDOR / GL_RENDERER cases in Chromium default to returning
+    # "WebKit" / "WebKit WebGL" when WEBGL_debug_renderer_info is not held,
+    # so no patch needed there. 0007a/b cover the extension-gated unmasked
+    # strings which are the real tell.
+
+
+def edits_0008_hardware_concurrency():
+    """
+    Cap navigator.hardwareConcurrency to 8 so we never report the 32 vCPUs of
+    a build pod or 16 vCPUs of a dev VM. 8 is the modal value for consumer
+    laptops / desktops and does not stand out.
+    """
+    cc = [
+        "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc",
+    ]
+    edit_string(
+        "0008_hardware_concurrency",
+        cc,
+        before='unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {',
+        after='unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {\n'
+              '  // 0008: cap at 8 to mimic common consumer hardware.\n'
+              '  const unsigned real = base::SysInfo::NumberOfProcessors();\n'
+              '  return std::min<unsigned>(real, 8u);',
+        marker='// 0008: cap at 8 to mimic common consumer hardware.',
+    )
+
+
+def edits_0009_ua_brands_normalize():
+    """
+    Normalize navigator.userAgentData.brands to match Chrome stable on Windows,
+    so sites can't fingerprint us as "Chromium 158 on Linux dev build".
+    """
+    # This is the bootstrap point for brand_version_list — in M158 it lives in
+    # components/embedder_support/user_agent_utils.cc.
+    cc = ["components/embedder_support/user_agent_utils.cc"]
+    # Inject a returning branch right at the top of GetUserAgentBrandList().
+    edit_string(
+        "0009_ua_brand_list",
+        cc,
+        before='std::vector<blink::UserAgentBrandVersion> GetUserAgentBrandList(',
+        after='std::vector<blink::UserAgentBrandVersion> GetUserAgentBrandList_OVERRIDE_(\n'
+              '    const std::string& major_version,\n'
+              '    blink::UserAgentBrandVersionType output_version_type,\n'
+              '    const UserAgentOptions& options) {\n'
+              '  // 0009: hard-code a Chrome-stable-on-Windows brand list.\n'
+              '  return {\n'
+              '    {"Not=A?Brand",     "99"},\n'
+              '    {"Google Chrome",   "158"},\n'
+              '    {"Chromium",        "158"},\n'
+              '  };\n'
+              '}\n'
+              'std::vector<blink::UserAgentBrandVersion> GetUserAgentBrandList(',
+        marker='0009: hard-code a Chrome-stable-on-Windows brand list',
+    )
+
 
 def edits_0003_capability_completeness():
     cc = ["media/capture/video/fake_video_capture_device.cc"]
@@ -439,6 +641,13 @@ def main():
     edits_0003_capability_completeness()
     edits_0004_audio_env_var()
     edits_0005_strip_fake_switches()
+    edits_0006_device_label()
+    edits_0007_webgl_vendor_renderer()
+    # 0008 (hardwareConcurrency cap) and 0009 (UA-CH brand list) are drafted
+    # but their anchors in M158 are uncertain. Enable only after verifying
+    # exact signatures against the live source tree.
+    # edits_0008_hardware_concurrency()
+    # edits_0009_ua_brands_normalize()
 
     # Write report.
     report_path = ROOT / ".apply_patches_report.json"

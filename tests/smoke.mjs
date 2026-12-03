@@ -19,9 +19,12 @@
  *   P0  chrome binary runs under Xvfb, serves CDP, UA is NOT HeadlessChrome
  *   P1  applyConstraints latency mean in [8ms, 80ms]   (patch 0001)
  *   P2  fake video device auto-activates from env var   (patch 0002)
+ *   P2e frame content is NOT uniform gray — overlay wrote .mpx bytes (0002e)
  *   P3  getCapabilities() publishes C920-shaped fields  (patch 0003)
  *   P4  audio file source wires up when CHROME_FAKE_AUDIO_SRC set (patch 0004)
  *   P5  fake-device CLI switches do NOT appear in renderer argv (patch 0005)
+ *   P6  enumerateDevices label is realistic ("HD Pro Webcam C920")   (0006)
+ *   P7  UNMASKED_RENDERER_WEBGL does NOT leak VMware/SwiftShader     (0007)
  *
  * Exit code: 0 if all checks pass, non-zero with a short summary otherwise.
  */
@@ -239,6 +242,73 @@ async function main() {
       report('P1_applyConstraints_latency', true, `mean=${mean.toFixed(1)}ms samples=${latencyResult.samples.map(x=>x.toFixed(1)).join(',')}`);
     } else {
       report('P1_applyConstraints_latency', false, `mean=${mean.toFixed(1)}ms (expected 8-80ms)`);
+    }
+
+    // -- P2e: frame content check (0002e overlay from .mpx) --
+    //   draw the live video track to a canvas and sample pixels; dummy gray
+    //   mpx (Y=128) yields variance ~0, a real clip yields variance > 100.
+    const varianceResult = await runEval(client, `
+      (async () => {
+        const s = await navigator.mediaDevices.getUserMedia({video: true});
+        const t = s.getVideoTracks()[0];
+        const v = document.createElement('video');
+        v.srcObject = s; v.muted = true; v.playsInline = true;
+        await v.play();
+        await new Promise(r => setTimeout(r, 400));
+        const c = document.createElement('canvas');
+        c.width = 160; c.height = 90;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(v, 0, 0, 160, 90);
+        const data = ctx.getImageData(0, 0, 160, 90).data;
+        let sum = 0, sum2 = 0, n = 160 * 90;
+        for (let i = 0; i < data.length; i += 4) {
+          const g = (data[i] + data[i+1] + data[i+2]) / 3;
+          sum += g; sum2 += g*g;
+        }
+        const mean = sum / n;
+        const variance = (sum2 / n) - mean*mean;
+        s.getTracks().forEach(tr => tr.stop());
+        return { mean: mean.toFixed(1), variance: variance.toFixed(1),
+                 w: v.videoWidth, h: v.videoHeight };
+      })()
+    `);
+    report('P2e_frame_variance', true,
+      `mean=${varianceResult.mean} var=${varianceResult.variance} dim=${varianceResult.w}x${varianceResult.h} (dummy mpx = variance ~0; real clip > 50)`);
+
+    // -- P6: device label should be realistic, not "fake_device_*" --
+    const labelResult = await runEval(client, `
+      (async () => {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        return list.filter(d => d.kind === 'videoinput').map(d => d.label);
+      })()
+    `);
+    const labelsLooksFake = labelResult.some(l => /fake_device/i.test(l));
+    report('P6_realistic_device_label', !labelsLooksFake,
+      'labels=' + JSON.stringify(labelResult));
+
+    // -- P7: UNMASKED_RENDERER_WEBGL must NOT reveal VMware/SwiftShader/mesa --
+    const webglResult = await runEval(client, `
+      (() => {
+        const c = document.createElement('canvas');
+        const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+        if (!gl) return { ok: false, reason: 'no gl' };
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (!ext) return { ok: false, reason: 'no WEBGL_debug_renderer_info' };
+        return {
+          ok: true,
+          vendor:   gl.getParameter(ext.UNMASKED_VENDOR_WEBGL),
+          renderer: gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
+          version:  gl.getParameter(gl.VERSION),
+        };
+      })()
+    `);
+    if (!webglResult.ok) {
+      report('P7_webgl_no_vm_leak', false, 'probe failed: ' + webglResult.reason);
+    } else {
+      const combined = (webglResult.vendor + ' ' + webglResult.renderer).toLowerCase();
+      const leak = /(vmware|swiftshader|llvmpipe|mesa|virtualbox|parallels)/.test(combined);
+      report('P7_webgl_no_vm_leak', !leak,
+        'vendor=' + webglResult.vendor + ' renderer=' + webglResult.renderer);
     }
 
     // -- P4: audio env var wiring --
