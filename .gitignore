@@ -3,17 +3,12 @@ dist/
 results/
 *.tar.gz
 *.tgz
+*.log
 
 # Local Chromium source tree (fetched by scripts/build.sh on build host).
 src/
 depot_tools/
 
-# Editor / OS noise.
-.DS_Store
-*.swp
-.vscode/
-.idea/
-
-# Local .mpx capture files (bulky, kept outside repo).
-*.mpx
-*.wav
+# Node modules (local CDP harness deps).
+node_modules/
+.apply_patches_report.json

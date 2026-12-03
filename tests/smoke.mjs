@@ -123,6 +123,7 @@ async function launchChrome({ port, httpPort, withAudio, display }) {
     // IMPORTANT: NO --headless — headful via Xvfb so HeadlessChrome UA /
     // navigator.webdriver tells do not surface.
     '--use-fake-ui-for-media-stream',            // auto-approve getUserMedia
+    '--use-fake-device-for-media-stream',        // activate FakeVideoCaptureDeviceFactory (needed for env-var MpxReader path)
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-features=TranslateUI',
