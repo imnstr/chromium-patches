@@ -288,14 +288,22 @@ def edits_0002_fake_video_device_wiring():
                      '                                    int bytes_per_row) {')
     # Overlay handles BOTH I420 (default FakeDevice format) and NV12. Reader
     # stores NV12 in-memory; for I420 we de-interleave UV on the fly.
+    # PacmanFramePainter has its own nested enum `Format` with members
+    # I420, NV12, Y16, SK_N32 (verified against M158 source). Use that scope,
+    # not media::VideoPixelFormat.
     anchor_after = anchor_before + (
         '\n'
         '  // 0002e overlay: copy frames from CHROME_FAKE_VIDEO_SRC when set.\n'
+        '  // Skips (falls through to pacman) when formats or dimensions do\n'
+        '  // not match the target buffer — bytes_per_row is the Y-plane stride\n'
+        '  // which (for FakeVideoCaptureDevice with no stride padding) equals\n'
+        '  // the target frame width.\n'
         '  {\n'
         '    static base::NoDestructor<std::unique_ptr<media::MpxReader>>\n'
         '        g_overlay(media::MpxReader::CreateFromEnv());\n'
-        '    if (*g_overlay && (pixel_format_ == PIXEL_FORMAT_NV12 ||\n'
-        '                       pixel_format_ == PIXEL_FORMAT_I420)) {\n'
+        '    if (*g_overlay && (pixel_format_ == Format::NV12 ||\n'
+        '                       pixel_format_ == Format::I420) &&\n'
+        '        (**g_overlay).width() == bytes_per_row) {\n'
         '      static std::atomic<size_t> frame_idx{0};\n'
         '      const auto& r = **g_overlay;\n'
         '      const int w = r.width();\n'
@@ -308,14 +316,14 @@ def edits_0002_fake_video_device_wiring():
         '                    src + y * w, copy_w);\n'
         '      }\n'
         '      const uint8_t* uv_src = src + w * h;\n'
-        '      if (pixel_format_ == PIXEL_FORMAT_NV12) {\n'
+        '      if (pixel_format_ == Format::NV12) {\n'
         '        uint8_t* uv_dst = target_buffer + h * bytes_per_row;\n'
         '        for (int y = 0; y < h / 2; ++y) {\n'
         '          std::memcpy(uv_dst + y * bytes_per_row,\n'
         '                      uv_src + y * w, copy_w);\n'
         '        }\n'
         '      } else {\n'
-        '        // PIXEL_FORMAT_I420: de-interleave UV into separate U then V\n'
+        '        // Format::I420: de-interleave UV into separate U then V\n'
         '        // planes of W/2 x H/2 each, placed right after the Y plane.\n'
         '        const int uv_w = w / 2;\n'
         '        uint8_t* u_dst = target_buffer + h * bytes_per_row;\n'
@@ -351,29 +359,24 @@ def edits_0006_device_label():
     "I am Chromium's fake device factory".
     """
     fac = ["media/capture/video/fake_video_capture_device_factory.cc"]
-    # display_name — the user-visible label
+    # display_name — the user-visible label. Keep %d so StringPrintf consumes
+    # its `entry_index` argument without -Wformat-extra-args; with device-count=1
+    # the resulting label is "HD Pro Webcam C920 #0".
     edit_string(
         "0006a_display_name",
         fac,
         before='"fake_device_%d"',
-        after='"HD Pro Webcam C920 (046d:082d)"',
-        marker='HD Pro Webcam C920',
+        after='"HD Pro Webcam C920 #%d"',
+        marker='HD Pro Webcam C920 #%d',
     )
-    # device_id — the stable device identifier (per device index)
+    # device_id mask — becomes entry.device_id after StringPrintf, which is
+    # also what navigator.mediaDevices.enumerateDevices()[*].deviceId returns.
     edit_string(
         "0006b_device_id",
         fac,
         before='"/dev/video%d"',
-        after='"046d:082d-c920-realtek-cam0"',
-        marker='046d:082d-c920-realtek',
-    )
-    # model_id — USB VID:PID-like identifier
-    edit_string(
-        "0006c_model_id",
-        fac,
-        before='"fake_device"',  # occasionally used as model_id literal
-        after='"046d:082d"',
-        marker='046d:082d',
+        after='"046d:082d-c920-usb-cam%d"',
+        marker='046d:082d-c920-usb-cam%d',
     )
 
 
@@ -384,35 +387,33 @@ def edits_0007_webgl_vendor_renderer():
     these would otherwise read "VMware, Inc." / "SwiftShader" / "ANGLE (VMware,
     SVGA3D; build RELEASE; ...)" — a dead giveaway.
 
-    Returns strings that match a common Intel integrated GPU on Windows.
+    In M158 the case labels use `WebGLDebugRendererInfo::kUnmasked*Webgl` (the
+    extension's enum), NOT `GL_UNMASKED_*_WEBGL`. We anchor on the inner
+    return expression `String(ContextGL()->GetString(GL_RENDERER)));` which
+    is unique to this file.
     """
     cc = [
         "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
     ]
-    # getParameter switch typically has:
-    #   case GL_UNMASKED_RENDERER_WEBGL:
-    #     return WebGLAny(script_state, String(ContextGL()->GetString(GL_RENDERER)));
-    # We prepend a return of a constant string before the ContextGL() call.
-    edit_string(
+    # edit_regex matches ALL occurrences (re.subn with no count), so even if
+    # WebGL1 and WebGL2 share this file and both have the pattern, both get
+    # spoofed. `expected` is loosened via a large upper bound in the WARN path.
+    edit_regex(
         "0007a_unmasked_renderer",
         cc,
-        before='case GL_UNMASKED_RENDERER_WEBGL:',
-        after='case GL_UNMASKED_RENDERER_WEBGL:\n'
-              '      return WebGLAny(script_state, String("ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.8577)"));',
+        pattern=re.escape('String(ContextGL()->GetString(GL_RENDERER)));'),
+        repl='String("ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.8577)"));',
         marker='Intel(R) UHD Graphics 620 Direct3D11',
+        expected=1,  # usually 1; WARN but still applies if >1
     )
-    edit_string(
+    edit_regex(
         "0007b_unmasked_vendor",
         cc,
-        before='case GL_UNMASKED_VENDOR_WEBGL:',
-        after='case GL_UNMASKED_VENDOR_WEBGL:\n'
-              '      return WebGLAny(script_state, String("Google Inc. (Intel)"));',
+        pattern=re.escape('String(ContextGL()->GetString(GL_VENDOR)));'),
+        repl='String("Google Inc. (Intel)"));',
         marker='Google Inc. (Intel)',
+        expected=1,
     )
-    # Plain GL_VENDOR / GL_RENDERER cases in Chromium default to returning
-    # "WebKit" / "WebKit WebGL" when WEBGL_debug_renderer_info is not held,
-    # so no patch needed there. 0007a/b cover the extension-gated unmasked
-    # strings which are the real tell.
 
 
 def edits_0008_hardware_concurrency():

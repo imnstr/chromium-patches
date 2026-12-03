@@ -37,14 +37,25 @@ echo "[run_oz] profile  = $PROFILE_DIR"
 echo
 
 # Launch chrome in the background so we return control to the terminal.
+# Flags:
+#   --use-fake-ui-for-media-stream        auto-approve getUserMedia
+#   --use-fake-device-for-media-stream    activate FakeVideoCaptureDevice
+#     (patch 0002d also honours CHROME_FAKE_VIDEO_SRC; keep the flag for
+#     environments where the env-var path doesn't fire)
+#   --enable-features=WebRtcHideLocalIpsWithMdns
+#     suppress host candidate IP leaks via RTCPeerConnection (mDNS-only)
+#   --disable-features=WebRtcAllowInputVolumeAdjustment
+#     prevent audio-driver probes that might look like fingerprinting
+#   --disable-gpu-sandbox / --no-sandbox   needed for root-user build host
 "$CHROME_BIN" \
   --user-data-dir="$PROFILE_DIR" \
   --no-sandbox \
   --use-fake-ui-for-media-stream \
   --use-fake-device-for-media-stream \
+  --enable-features=WebRtcHideLocalIpsWithMdns \
+  --disable-features=WebRtcAllowInputVolumeAdjustment,TranslateUI \
   --no-first-run \
   --no-default-browser-check \
-  --disable-features=TranslateUI \
   --remote-debugging-port="$CDP_PORT" \
   --window-size=1280,900 \
   about:blank \

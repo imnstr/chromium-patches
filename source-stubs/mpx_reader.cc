@@ -31,9 +31,19 @@ namespace media {
 
 namespace {
 
-constexpr int kDefaultWidth = 1280;
-constexpr int kDefaultHeight = 720;
 constexpr char kEnvVar[] = "CHROME_FAKE_VIDEO_SRC";
+
+// Try these resolutions in order of preference. The first one whose
+// NV12-frame-size divides the file size evenly wins. 1280x720 matches a
+// patched FakeVideoCaptureDevice default; 640x480 matches the stock
+// default; 1920x1080 and 320x240 cover the common range.
+struct Resolution { int w; int h; };
+constexpr Resolution kCandidateResolutions[] = {
+  {1280, 720},
+  { 640, 480},
+  {1920, 1080},
+  { 320, 240},
+};
 
 size_t NV12FrameSize(int w, int h) {
   return static_cast<size_t>(w) * h * 3 / 2;
@@ -69,22 +79,33 @@ std::unique_ptr<MpxReader> MpxReader::CreateFromPath(
     LOG(ERROR) << "MpxReader: empty file " << path.value();
     return nullptr;
   }
-  int width = kDefaultWidth;
-  int height = kDefaultHeight;
-  PixelFormat fmt;
+  int width = 0;
+  int height = 0;
+  PixelFormat fmt = PixelFormat::kNV12;
   size_t frame_bytes = 0;
-  size_t nv12 = NV12FrameSize(width, height);
-  size_t rgba = RGBAFrameSize(width, height);
-  if (size % nv12 == 0) {
-    fmt = PixelFormat::kNV12;
-    frame_bytes = nv12;
-  } else if (size % rgba == 0) {
-    fmt = PixelFormat::kRGBA;
-    frame_bytes = rgba;
-  } else {
+  // Try each candidate resolution; the first one that divides evenly wins.
+  for (const auto& r : kCandidateResolutions) {
+    const size_t nv12 = NV12FrameSize(r.w, r.h);
+    const size_t rgba = RGBAFrameSize(r.w, r.h);
+    if (nv12 > 0 && static_cast<size_t>(size) % nv12 == 0) {
+      width = r.w;
+      height = r.h;
+      fmt = PixelFormat::kNV12;
+      frame_bytes = nv12;
+      break;
+    }
+    if (rgba > 0 && static_cast<size_t>(size) % rgba == 0) {
+      width = r.w;
+      height = r.h;
+      fmt = PixelFormat::kRGBA;
+      frame_bytes = rgba;
+      break;
+    }
+  }
+  if (frame_bytes == 0) {
     LOG(ERROR) << "MpxReader: file size " << size
-               << " does not match NV12(" << nv12 << ") or RGBA(" << rgba
-               << ") at " << width << "x" << height;
+               << " does not divide evenly as NV12/RGBA at any candidate "
+               << "resolution (tried 1280x720, 640x480, 1920x1080, 320x240)";
     return nullptr;
   }
   const size_t frame_count = static_cast<size_t>(size) / frame_bytes;
