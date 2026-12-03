@@ -401,13 +401,16 @@ def edits_0007_webgl_vendor_renderer():
     # edit_regex matches ALL occurrences (re.subn with no count), so even if
     # WebGL1 and WebGL2 share this file and both have the pattern, both get
     # spoofed. `expected` is loosened via a large upper bound in the WARN path.
+    # Keep the renderer string consistent with the browser's UA ("X11; Linux
+    # x86_64"). D3D11 strings would flag as UA/GPU inconsistency. ANGLE on
+    # Linux typically wraps Mesa OpenGL, so mimic that path.
     edit_regex(
         "0007a_unmasked_renderer",
         cc,
         pattern=re.escape('String(ContextGL()->GetString(GL_RENDERER)));'),
-        repl='String("ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11-27.20.100.8577)"));',
-        marker='Intel(R) UHD Graphics 620 Direct3D11',
-        expected=1,  # usually 1; WARN but still applies if >1
+        repl='String("ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)"));',
+        marker='Mesa Intel(R) UHD Graphics 620 (KBL GT2)',
+        expected=1,
     )
     edit_regex(
         "0007b_unmasked_vendor",
