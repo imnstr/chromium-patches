@@ -2,8 +2,13 @@
 /**
  * smoke.mjs — per-patch verification of a built Chrome binary.
  *
- * Requires: Node 20+, packages `chrome-remote-interface` and `ws`.
- *   npm i chrome-remote-interface ws
+ * HEADFUL via Xvfb — not --headless=new. Headless chromium leaks
+ * HeadlessChrome/N UA, navigator.webdriver=true and other tells that
+ * most anti-bot stacks (including the one in front of Oz) key on.
+ *
+ * Requires: Xvfb installed, Node 20+, chrome-remote-interface npm package.
+ *   sudo apt-get install -y xvfb
+ *   npm i chrome-remote-interface
  *
  * Usage:
  *   CHROME_BIN=/path/to/chrome \
@@ -11,10 +16,10 @@
  *   node tests/smoke.mjs
  *
  * What it checks (one patch at a time):
- *   P0  chrome binary runs, serves CDP   -> baseline
- *   P1  applyConstraints latency is >=8ms and <80ms on average (patch 0001)
- *   P2  fake video device auto-activates from env var (patch 0002)
- *   P3  getCapabilities() publishes C920-shaped fields (patch 0003)
+ *   P0  chrome binary runs under Xvfb, serves CDP, UA is NOT HeadlessChrome
+ *   P1  applyConstraints latency mean in [8ms, 80ms]   (patch 0001)
+ *   P2  fake video device auto-activates from env var   (patch 0002)
+ *   P3  getCapabilities() publishes C920-shaped fields  (patch 0003)
  *   P4  audio file source wires up when CHROME_FAKE_AUDIO_SRC set (patch 0004)
  *   P5  fake-device CLI switches do NOT appear in renderer argv (patch 0005)
  *
@@ -89,21 +94,40 @@ async function runEval(client, expression) {
   return r.result.value;
 }
 
-async function launchChrome({ port, httpPort, withAudio }) {
+// Start an Xvfb virtual display and wait until it accepts X11 connections.
+// Returns { xvfb, display } so the caller can later kill the xvfb process.
+async function startXvfb(display) {
+  const xvfb = spawn('Xvfb', [display, '-screen', '0', '1280x720x24', '-nolisten', 'tcp'],
+                     { stdio: ['ignore', 'ignore', 'pipe'] });
+  // Poll for a short time until xdpyinfo or just existence of lock file.
+  const lockFile = `/tmp/.X${display.replace(':', '')}-lock`;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (existsSync(lockFile)) return { xvfb, display };
+    await sleep(100);
+  }
+  if (!xvfb.killed) xvfb.kill('SIGKILL');
+  throw new Error('Xvfb did not come up on ' + display);
+}
+
+async function launchChrome({ port, httpPort, withAudio, display }) {
   const env = {
     ...process.env,
+    DISPLAY: display,
     CHROME_FAKE_VIDEO_SRC: FAKE_VIDEO_SRC,
   };
   if (withAudio && FAKE_AUDIO_SRC) env.CHROME_FAKE_AUDIO_SRC = FAKE_AUDIO_SRC;
   const args = [
     `--user-data-dir=/tmp/smoke-profile-${port}`,
-    '--no-sandbox',
-    '--headless=new',
-    '--disable-gpu',
-    '--use-fake-ui-for-media-stream',           // auto-approve getUserMedia prompt
+    '--no-sandbox',                              // root-user build host
+    // IMPORTANT: NO --headless — headful via Xvfb so HeadlessChrome UA /
+    // navigator.webdriver tells do not surface.
+    '--use-fake-ui-for-media-stream',            // auto-approve getUserMedia
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-features=TranslateUI',
     `--remote-debugging-port=${port}`,
+    `--window-size=1280,720`,
     `http://127.0.0.1:${httpPort}/`,
   ];
   await rm(`/tmp/smoke-profile-${port}`, { recursive: true, force: true });
@@ -132,13 +156,24 @@ async function main() {
   const httpPort = await freePort();
   const httpSrv = await startStaticServer(httpPort);
 
-  const child = await launchChrome({ port, httpPort, withAudio: !!FAKE_AUDIO_SRC });
+  // Pick a free X display. :99 is conventional for test runs.
+  const display = ':' + (99 + Math.floor(Math.random() * 100));
+  const { xvfb } = await startXvfb(display);
+
+  const child = await launchChrome({ port, httpPort, withAudio: !!FAKE_AUDIO_SRC, display });
 
   let client;
   try {
     client = await cdpConnect(port);
     await client.Runtime.enable();
-    report('P0_chrome_cdp_ready', true, `chrome up on port ${port}`);
+    report('P0_chrome_cdp_ready', true, `chrome up on port ${port} display ${display}`);
+
+    // P0b: check UA does NOT contain "HeadlessChrome" — headful should win.
+    const ua = await runEval(client, 'navigator.userAgent');
+    const webdriver = await runEval(client, 'navigator.webdriver === true');
+    const headless_in_ua = /headless/i.test(ua);
+    report('P0b_not_headless', !headless_in_ua && !webdriver,
+      `UA=${ua.slice(0,80)}... webdriver=${webdriver}`);
 
     // -- P2: fake device auto-activation --
     const gumResult = await runEval(client, `
@@ -263,6 +298,7 @@ async function main() {
     if (client) await client.close().catch(() => {});
   } finally {
     await killChrome(child);
+    try { xvfb.kill('SIGTERM'); } catch {}
     httpSrv.close();
   }
 
