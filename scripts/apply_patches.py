@@ -234,8 +234,33 @@ def edits_0002_fake_video_device_wiring():
     edit_string("0002c_factory_include", fac,
                 '#include "media/capture/video/fake_video_capture_device_factory.h"\n',
                 '#include "media/capture/video/fake_video_capture_device_factory.h"\n'
-                '#include "media/capture/video/mpx_reader.h"\n',
+                '#include "media/capture/video/mpx_reader.h"\n'
+                '#include "base/environment.h"\n',
                 marker='#include "media/capture/video/mpx_reader.h"')
+
+    # 0002d: factory constructor auto-activates fake device when
+    # CHROME_FAKE_VIDEO_SRC env var is set — without the CLI switch.
+    # SetToDefaultDevicesConfig(1) populates devices_config_ so that
+    # GetDevicesInfo() returns a usable device and CreateDevice() succeeds.
+    #
+    # The constructor body in M158 contains a DCHECK on thread_checker_ and
+    # calls to SetToDefaultDevicesConfig / ParseFakeDevicesConfigFromOptionsString
+    # depending on CLI. We inject an unconditional env-var check up front so it
+    # wins over the no-switch default of an empty config.
+    edit_string(
+        "0002d_factory_env_activation",
+        fac,
+        before='FakeVideoCaptureDeviceFactory::FakeVideoCaptureDeviceFactory() {',
+        after='FakeVideoCaptureDeviceFactory::FakeVideoCaptureDeviceFactory() {\n'
+              '  {\n'
+              '    auto env = base::Environment::Create();\n'
+              '    auto src = env->GetVar("CHROME_FAKE_VIDEO_SRC");\n'
+              '    if (src && !src->empty()) {\n'
+              '      SetToDefaultDevicesConfig(1);\n'
+              '    }\n'
+              '  }',
+        marker='"CHROME_FAKE_VIDEO_SRC"',
+    )
 
 
 def edits_0003_capability_completeness():
@@ -340,10 +365,21 @@ def edits_0005_strip_fake_switches():
         record("0005_strip", "WARN_NO_FILE", f"candidates={f}")
         return
     txt = p.read_text()
-    marker = 'strip fake-device switches from renderer command line'
+    marker = 'env-var-based synthesized capture pipeline is active'
     if marker in txt:
         record("0005_strip", "SKIPPED", "already applied")
         return
+    # Ensure base/environment.h is included (needed for the env-var guard).
+    if '#include "base/environment.h"' not in txt:
+        include_anchor = '#include "base/command_line.h"'
+        if include_anchor in txt:
+            txt = txt.replace(
+                include_anchor,
+                include_anchor + '\n#include "base/environment.h"',
+                1,
+            )
+            p.write_text(txt)
+            record("0005_env_include", "APPLIED", p.name)
 
     # Use the unique comment `// Pass on the browser locale.` inside
     # AppendRendererCommandLine as the anchor — scoping by function name
@@ -355,16 +391,27 @@ def edits_0005_strip_fake_switches():
                "// Pass on the browser locale. comment not found")
         return
 
+    # Conditional strip: only strip the fake-device switches when the operator
+    # has enabled the synthesized capture pipeline via env vars. Without that
+    # guard this edit would break Chromium's own test infrastructure that
+    # legitimately uses --use-fake-device-for-media-stream.
     strip_block = (
         '  // strip fake-device switches from renderer command line\n'
-        '  static constexpr const char* kStripSwitches[] = {\n'
-        '      "use-fake-device-for-media-stream",\n'
-        '      "use-fake-ui-for-media-stream",\n'
-        '      "use-file-for-fake-video-capture",\n'
-        '      "use-file-for-fake-audio-capture",\n'
-        '  };\n'
-        '  for (const char* sw : kStripSwitches) {\n'
-        '    command_line->RemoveSwitch(sw);\n'
+        '  // when the env-var-based synthesized capture pipeline is active.\n'
+        '  {\n'
+        '    auto strip_env = base::Environment::Create();\n'
+        '    auto strip_v = strip_env->GetVar("CHROME_FAKE_VIDEO_SRC");\n'
+        '    if (strip_v && !strip_v->empty()) {\n'
+        '      static constexpr const char* kStripSwitches[] = {\n'
+        '          "use-fake-device-for-media-stream",\n'
+        '          "use-fake-ui-for-media-stream",\n'
+        '          "use-file-for-fake-video-capture",\n'
+        '          "use-file-for-fake-audio-capture",\n'
+        '      };\n'
+        '      for (const char* sw : kStripSwitches) {\n'
+        '        command_line->RemoveSwitch(sw);\n'
+        '      }\n'
+        '    }\n'
         '  }\n\n'
     )
     # Insert the strip block just before the locale-passing block.

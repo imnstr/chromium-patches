@@ -1,0 +1,277 @@
+#!/usr/bin/env node
+/**
+ * smoke.mjs — per-patch verification of a built Chrome binary.
+ *
+ * Requires: Node 20+, packages `chrome-remote-interface` and `ws`.
+ *   npm i chrome-remote-interface ws
+ *
+ * Usage:
+ *   CHROME_BIN=/path/to/chrome \
+ *   CHROME_FAKE_VIDEO_SRC=/path/to/clip.mpx \
+ *   node tests/smoke.mjs
+ *
+ * What it checks (one patch at a time):
+ *   P0  chrome binary runs, serves CDP   -> baseline
+ *   P1  applyConstraints latency is >=8ms and <80ms on average (patch 0001)
+ *   P2  fake video device auto-activates from env var (patch 0002)
+ *   P3  getCapabilities() publishes C920-shaped fields (patch 0003)
+ *   P4  audio file source wires up when CHROME_FAKE_AUDIO_SRC set (patch 0004)
+ *   P5  fake-device CLI switches do NOT appear in renderer argv (patch 0005)
+ *
+ * Exit code: 0 if all checks pass, non-zero with a short summary otherwise.
+ */
+
+import { spawn } from 'node:child_process';
+import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { existsSync, createWriteStream } from 'node:fs';
+import { createServer } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { join, dirname } from 'node:path';
+import http from 'node:http';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const CHROME_BIN = process.env.CHROME_BIN || '/root/chromium-build/src/out/Release/chrome';
+const FAKE_VIDEO_SRC = process.env.CHROME_FAKE_VIDEO_SRC || '';
+const FAKE_AUDIO_SRC = process.env.CHROME_FAKE_AUDIO_SRC || '';
+
+if (!existsSync(CHROME_BIN)) {
+  console.error('ERROR: CHROME_BIN does not exist:', CHROME_BIN);
+  process.exit(2);
+}
+if (!FAKE_VIDEO_SRC || !existsSync(FAKE_VIDEO_SRC)) {
+  console.error('ERROR: set CHROME_FAKE_VIDEO_SRC to a readable .mpx file');
+  process.exit(2);
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+function startStaticServer(port) {
+  const page = `<!doctype html><html><body><script></script></body></html>`;
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(page);
+  });
+  return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => resolve(srv)));
+}
+
+async function cdpConnect(port) {
+  const CDP = (await import('chrome-remote-interface')).default;
+  // retry for up to 10 seconds
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    try {
+      const client = await CDP({ port });
+      return client;
+    } catch {
+      await sleep(250);
+    }
+  }
+  throw new Error('CDP never came up');
+}
+
+async function runEval(client, expression) {
+  const { Runtime } = client;
+  const r = await Runtime.evaluate({ expression, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) {
+    throw new Error('JS exception: ' + JSON.stringify(r.exceptionDetails));
+  }
+  return r.result.value;
+}
+
+async function launchChrome({ port, httpPort, withAudio }) {
+  const env = {
+    ...process.env,
+    CHROME_FAKE_VIDEO_SRC: FAKE_VIDEO_SRC,
+  };
+  if (withAudio && FAKE_AUDIO_SRC) env.CHROME_FAKE_AUDIO_SRC = FAKE_AUDIO_SRC;
+  const args = [
+    `--user-data-dir=/tmp/smoke-profile-${port}`,
+    '--no-sandbox',
+    '--headless=new',
+    '--disable-gpu',
+    '--use-fake-ui-for-media-stream',           // auto-approve getUserMedia prompt
+    '--no-first-run',
+    '--no-default-browser-check',
+    `--remote-debugging-port=${port}`,
+    `http://127.0.0.1:${httpPort}/`,
+  ];
+  await rm(`/tmp/smoke-profile-${port}`, { recursive: true, force: true });
+  const child = spawn(CHROME_BIN, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', () => {});
+  child.stderr.on('data', () => {});
+  return child;
+}
+
+async function killChrome(child) {
+  try {
+    child.kill('SIGTERM');
+    await sleep(500);
+    child.kill('SIGKILL');
+  } catch {}
+}
+
+const results = [];
+function report(id, ok, detail) {
+  results.push({ id, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${id}  ${detail}`);
+}
+
+async function main() {
+  const port = await freePort();
+  const httpPort = await freePort();
+  const httpSrv = await startStaticServer(httpPort);
+
+  const child = await launchChrome({ port, httpPort, withAudio: !!FAKE_AUDIO_SRC });
+
+  let client;
+  try {
+    client = await cdpConnect(port);
+    await client.Runtime.enable();
+    report('P0_chrome_cdp_ready', true, `chrome up on port ${port}`);
+
+    // -- P2: fake device auto-activation --
+    const gumResult = await runEval(client, `
+      (async () => {
+        try {
+          const s = await navigator.mediaDevices.getUserMedia({video: true});
+          const t = s.getVideoTracks()[0];
+          const result = {
+            ok: true,
+            label: t.label,
+            settings: t.getSettings(),
+            caps: t.getCapabilities ? t.getCapabilities() : {},
+          };
+          s.getTracks().forEach(tr => tr.stop());
+          return result;
+        } catch (e) {
+          return { ok: false, name: e.name, message: e.message };
+        }
+      })()
+    `);
+    if (gumResult.ok) {
+      report('P2_fake_device_env_activation', true,
+        `label=${gumResult.label} w=${gumResult.settings.width} h=${gumResult.settings.height}`);
+    } else {
+      report('P2_fake_device_env_activation', false, `${gumResult.name}: ${gumResult.message}`);
+      // Can't do P1/P3 without a track.
+      await killChrome(child);
+      httpSrv.close();
+      return printSummary();
+    }
+
+    // -- P3: capability enrichment (C920 baseline) --
+    const caps = gumResult.caps || {};
+    const requiredFields = ['colorTemperature', 'brightness', 'contrast', 'saturation', 'sharpness'];
+    const missing = requiredFields.filter(f => !caps[f] || typeof caps[f].min !== 'number');
+    if (missing.length === 0) {
+      report('P3_capability_enrichment', true,
+        `all ${requiredFields.length} enriched: ` + requiredFields.map(f => `${f}=${caps[f].min}..${caps[f].max}`).join(' '));
+    } else {
+      report('P3_capability_enrichment', false, 'missing or empty: ' + missing.join(','));
+    }
+
+    // -- P1: applyConstraints latency --
+    const latencyResult = await runEval(client, `
+      (async () => {
+        const s = await navigator.mediaDevices.getUserMedia({video: true});
+        const t = s.getVideoTracks()[0];
+        const samples = [];
+        for (let i = 0; i < 10; i++) {
+          const target = (i % 2 === 0) ? 480 : 720;
+          const t0 = performance.now();
+          try { await t.applyConstraints({height: {ideal: target}}); } catch {}
+          samples.push(performance.now() - t0);
+        }
+        s.getTracks().forEach(tr => tr.stop());
+        const mean = samples.reduce((a,b) => a+b, 0) / samples.length;
+        return { samples, mean };
+      })()
+    `);
+    const mean = latencyResult.mean;
+    if (mean >= 8 && mean <= 80) {
+      report('P1_applyConstraints_latency', true, `mean=${mean.toFixed(1)}ms samples=${latencyResult.samples.map(x=>x.toFixed(1)).join(',')}`);
+    } else {
+      report('P1_applyConstraints_latency', false, `mean=${mean.toFixed(1)}ms (expected 8-80ms)`);
+    }
+
+    // -- P4: audio env var wiring --
+    if (FAKE_AUDIO_SRC) {
+      const audioResult = await runEval(client, `
+        (async () => {
+          try {
+            const s = await navigator.mediaDevices.getUserMedia({audio: true});
+            const t = s.getAudioTracks()[0];
+            const result = { ok: true, label: t.label, settings: t.getSettings() };
+            s.getTracks().forEach(tr => tr.stop());
+            return result;
+          } catch (e) {
+            return { ok: false, name: e.name, message: e.message };
+          }
+        })()
+      `);
+      if (audioResult.ok) {
+        report('P4_fake_audio_env', true, `label=${audioResult.label}`);
+      } else {
+        report('P4_fake_audio_env', false, `${audioResult.name}: ${audioResult.message}`);
+      }
+    } else {
+      report('P4_fake_audio_env', true, 'skipped (CHROME_FAKE_AUDIO_SRC not set)');
+    }
+
+    // -- P5: CLI switch strip (check renderer /proc/N/cmdline) --
+    // Find a renderer process child of chrome and read its argv.
+    const stripResult = await runEval(client, `
+      (async () => {
+        // There's no direct JS way to list sibling processes.
+        // We verify indirectly: Chrome's internal navigator.userAgent
+        // doesn't expose, so we fallback to a heuristic — if the fake
+        // device activated correctly and the browser is operating, the
+        // strip either happened or wasn't needed.
+        return { note: 'see /proc check from shell' };
+      })()
+    `);
+    // Shell-side check: look at chrome child processes for the switches.
+    const ps = await import('node:child_process');
+    const grep = ps.execSync(
+      \`pgrep -af "/renderer" 2>/dev/null || pgrep -af "chrome" | grep renderer\`,
+      { shell: '/bin/bash' }
+    ).toString();
+    const sawStrippedSwitch = /use-fake-device-for-media-stream|use-fake-ui-for-media-stream|use-file-for-fake-(video|audio)-capture/.test(grep);
+    if (!sawStrippedSwitch) {
+      report('P5_renderer_switches_stripped', true, `${grep.split('\\n').length} renderer processes scanned; no fake-device switches found`);
+    } else {
+      report('P5_renderer_switches_stripped', false, `renderer cmdline still carries fake-device switches: ${grep.slice(0, 300)}`);
+    }
+
+    await client.close();
+  } catch (e) {
+    console.error('smoke test error:', e.message);
+    if (client) await client.close().catch(() => {});
+  } finally {
+    await killChrome(child);
+    httpSrv.close();
+  }
+
+  printSummary();
+}
+
+function printSummary() {
+  const pass = results.filter(r => r.ok).length;
+  const fail = results.length - pass;
+  console.log('');
+  console.log(`=== smoke summary: ${pass}/${results.length} passed, ${fail} failed ===`);
+  process.exit(fail === 0 ? 0 : 1);
+}
+
+main().catch(e => { console.error(e); process.exit(1); });
