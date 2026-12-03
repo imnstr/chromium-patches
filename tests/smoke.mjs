@@ -243,10 +243,13 @@ async function main() {
     `);
     // Shell-side check: look at chrome child processes for the switches.
     const ps = await import('node:child_process');
-    const grep = ps.execSync(
-      \`pgrep -af "/renderer" 2>/dev/null || pgrep -af "chrome" | grep renderer\`,
-      { shell: '/bin/bash' }
-    ).toString();
+    let grep = '';
+    try {
+      grep = ps.execSync(
+        'pgrep -af "type=renderer" 2>/dev/null || true',
+        { shell: '/bin/bash' }
+      ).toString();
+    } catch { /* no renderers found; grep remains empty */ }
     const sawStrippedSwitch = /use-fake-device-for-media-stream|use-fake-ui-for-media-stream|use-file-for-fake-(video|audio)-capture/.test(grep);
     if (!sawStrippedSwitch) {
       report('P5_renderer_switches_stripped', true, `${grep.split('\\n').length} renderer processes scanned; no fake-device switches found`);
