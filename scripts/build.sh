@@ -24,7 +24,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PATCHES_DIR="${PATCHES_DIR:-$ROOT/patches}"
 STUBS_DIR="${STUBS_DIR:-$ROOT/source-stubs}"
-MILESTONE="${MILESTONE:-}"
+# Default to M158 stable branch — matching V8 submodule, no feature-flag drift.
+# Set MILESTONE=main to track trunk (may require extra fixes for V8 drift).
+MILESTONE="${MILESTONE:-branch-heads/8127}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc 2>/dev/null || echo 8)}"
 
 DO_FETCH=1
